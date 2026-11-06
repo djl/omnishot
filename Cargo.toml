@@ -1,0 +1,15 @@
+[package]
+name = "omnishot"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+png = "0.18.1"
+rustix = { version = "1.1.6", features = ["fs"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+x11rb = { version = "0.14.0", features = ["randr", "render"] }
+
+[profile.release]
+strip = true

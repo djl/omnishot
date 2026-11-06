@@ -1,0 +1,7 @@
+/target
+*.png
+
+# Devenv
+.devenv*
+devenv.local.nix
+devenv.local.yaml
