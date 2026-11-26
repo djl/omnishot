@@ -45,7 +45,7 @@ For example, to use wmenu: `OMNISHOT_MENU=wmenu omnishot -w`.
 
 - Wayland: outputs with different scales are not supported by `-d`/`-s`.
 - Wayland `-w`: wlroots <= 0.20.2 pads some windows (e.g. Firefox) with black. On sway, omnishot
-  crops this using the window size from `swaymsg`; elsewhere the padding stays. Fixed in wlroots
+  crops this using the window size from Sway IPC (`$SWAYSOCK`); elsewhere the padding stays. Fixed in wlroots
   [3513da76](https://gitlab.freedesktop.org/wlroots/wlroots/-/commit/3513da76c42a65b5e1cc70a553461d07f67da119).
 - X11: the border's alpha is ignored without a compositor.
 

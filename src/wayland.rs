@@ -260,9 +260,32 @@ fn rotate_cw(img: &Image) -> Image {
 /// The window's content size from sway's IPC tree, matched by foreign-toplevel identifier.
 /// None off sway or when not found. (Hand-scanned: avoids a JSON dependency for two numbers.)
 fn sway_window_size(identifier: &str) -> Option<(u32, u32)> {
-    std::env::var_os("SWAYSOCK")?;
-    let out = std::process::Command::new("swaymsg").args(["-r", "-t", "get_tree"]).output().ok()?;
-    window_size_in_tree(&String::from_utf8_lossy(&out.stdout), identifier)
+    let sock = std::env::var_os("SWAYSOCK")?;
+    let mut stream = std::os::unix::net::UnixStream::connect(sock).ok()?;
+    let tree = sway_ipc_get_tree(&mut stream)?;
+    window_size_in_tree(&tree, identifier)
+}
+
+/// Send an i3/sway IPC GET_TREE (type 4) request and return the JSON payload.
+fn sway_ipc_get_tree(stream: &mut (impl Read + std::io::Write)) -> Option<String> {
+    const MAGIC: &[u8; 6] = b"i3-ipc";
+    const GET_TREE: u32 = 4;
+    let mut req = [0u8; 14];
+    req[..6].copy_from_slice(MAGIC);
+    req[10..14].copy_from_slice(&GET_TREE.to_le_bytes());
+    stream.write_all(&req).ok()?;
+    let mut hdr = [0u8; 14];
+    stream.read_exact(&mut hdr).ok()?;
+    if &hdr[..6] != MAGIC || u32::from_le_bytes(hdr[10..14].try_into().ok()?) != GET_TREE {
+        return None;
+    }
+    let len = u32::from_le_bytes(hdr[6..10].try_into().ok()?) as usize;
+    if len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body).ok()?;
+    String::from_utf8(body).ok()
 }
 
 fn window_size_in_tree(tree: &str, identifier: &str) -> Option<(u32, u32)> {
@@ -880,6 +903,24 @@ mod tests {
         assert_eq!(super::window_size_in_tree(tree, "bb"), Some((3840, 2108)));
         assert_eq!(super::window_size_in_tree(tree, "aa"), Some((10, 20)));
         assert_eq!(super::window_size_in_tree(tree, "cc"), None);
+
+        // Verify i3/sway IPC framing over a real Unix socket pair.
+        use std::io::{Read, Write};
+        let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut req = [0u8; 14];
+            server.read_exact(&mut req).unwrap();
+            assert_eq!(&req[..6], b"i3-ipc");
+            assert_eq!(u32::from_le_bytes(req[6..10].try_into().unwrap()), 0);
+            assert_eq!(u32::from_le_bytes(req[10..14].try_into().unwrap()), 4);
+            let mut reply = Vec::from(&b"i3-ipc"[..]);
+            reply.extend_from_slice(&(tree.len() as u32).to_le_bytes());
+            reply.extend_from_slice(&4u32.to_le_bytes());
+            reply.extend_from_slice(tree.as_bytes());
+            server.write_all(&reply).unwrap();
+        });
+        assert_eq!(super::sway_ipc_get_tree(&mut client).as_deref(), Some(tree));
+        h.join().unwrap();
     }
 
     #[test]
