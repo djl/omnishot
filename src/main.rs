@@ -22,11 +22,6 @@ impl Colors {
         };
         Ok(Colors { border: get("OMNISHOT_BORDER", "#ff5f00")?, dim: get("OMNISHOT_DIM", "#00000080")? })
     }
-
-    /// slurp-style "#rrggbbaa", for the Wayland backend.
-    pub fn hex(c: [u8; 4]) -> String {
-        format!("#{:02x}{:02x}{:02x}{:02x}", c[0], c[1], c[2], c[3])
-    }
 }
 
 /// "#rrggbb" (opaque) or "#rrggbbaa" -> [r, g, b, a].
@@ -124,6 +119,24 @@ fn parse_pick(pick: &str, n: usize) -> Option<usize> {
     pick.split_whitespace().next()?.parse().ok().filter(|&i| i < n)
 }
 
+/// Local time as `YYYY-MM-DD-HHMMSS`.
+fn timestamp() -> Result<String> {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return Err("localtime_r failed".into());
+    }
+    Ok(format!(
+        "{:04}-{:02}-{:02}-{:02}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+    ))
+}
+
 fn usage(code: i32) -> ! {
     eprintln!(
         "Usage: omnishot [options] [filename]\n\n\
@@ -166,8 +179,7 @@ fn main() -> Result<()> {
         Some(p) => std::fs::File::create(p)?,
         None => {
             let prefix = std::env::var("OMNISHOT_PREFIX").unwrap_or_else(|_| "screenshot".into());
-            let stamp = Command::new("date").arg("+%F-%H%M%S").output()?.stdout;
-            let base = format!("{prefix}-{}", String::from_utf8_lossy(&stamp).trim());
+            let base = format!("{prefix}-{}", timestamp()?);
             // Never overwrite an earlier shot from the same second: add -1, -2, ...
             let mut n = 0;
             loop {
@@ -202,7 +214,6 @@ mod tests {
         assert_eq!(parse_color("#ff5f0"), None);
         assert_eq!(parse_color("#gg0000"), None);
         assert_eq!(parse_color("#ééé"), None);
-        assert_eq!(Colors::hex([0xff, 0x5f, 0, 0x80]), "#ff5f0080");
     }
 
     #[test]
@@ -222,5 +233,19 @@ mod tests {
         dst.blit(&src, 1, -1);
         // only dst (1,0) is covered
         assert_eq!(dst.rgba, [0, 0, 0, 0, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn timestamp_format() {
+        let s = timestamp().unwrap();
+        let b = s.as_bytes();
+        assert_eq!(b.len(), 17, "got {s:?}");
+        for (i, &c) in b.iter().enumerate() {
+            if matches!(i, 4 | 7 | 10) {
+                assert_eq!(c, b'-', "got {s:?}");
+            } else {
+                assert!(c.is_ascii_digit(), "got {s:?}");
+            }
+        }
     }
 }

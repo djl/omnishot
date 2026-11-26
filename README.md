@@ -23,7 +23,7 @@ Without a filename it writes `screenshot-YYYY-MM-DD-HHMMSS.png` in the current d
 ## Backends
 
 - **Wayland** (used when `$WAYLAND_DISPLAY` is set): `ext-image-copy-capture-v1`.
-  Needs wlroots >= 0.19 / sway >= 1.11. `-m` and `-s` need [slurp](https://github.com/emersion/slurp).
+  Needs wlroots >= 0.19 / sway >= 1.11. `-m` and `-s` use a built-in `zwlr_layer_shell_v1` overlay.
   `-w` needs `ext-foreign-toplevel-image-capture-source-v1` (sway, labwc, river, Hyprland, niri;
   not Wayfire) and picks from a window list via `$OMNISHOT_MENU`. Rotated and flipped outputs are
   handled.
