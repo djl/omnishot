@@ -11,7 +11,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
-x11rb = { version = "0.14.0", features = ["randr", "render"] }
+x11rb = { version = "0.14.0", features = ["randr", "shape"] }
 
 [profile.release]
 strip = true

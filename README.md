@@ -27,15 +27,15 @@ Without a filename it writes `screenshot-YYYY-MM-DD-HHMMSS.png` in the current d
   `-w` needs `ext-foreign-toplevel-image-capture-source-v1` (sway, labwc, river, Hyprland, niri;
   not Wayfire) and picks from a window list via `$OMNISHOT_MENU`. Rotated and flipped outputs are
   handled.
-- **X11**: core `GetImage` plus RandR. Selection and window picking are built in; the screen is
-  frozen while you select, so the overlay never appears in the shot.
+- **X11**: core `GetImage` plus RandR. Selection and window picking are built in and drawn live on
+  the screen; the shot is taken after the overlay closes, so the overlay never appears in it.
 
 ## Environment
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `OMNISHOT_BORDER` | `#ff5f00` | selection outline, `#rrggbb[aa]` |
-| `OMNISHOT_DIM` | `#00000080` | shade over unselected areas |
+| `OMNISHOT_DIM` | `#00000080` | shade over unselected areas (X11: needs a compositing manager) |
 | `OMNISHOT_MENU` | `rofi -dmenu -i -format i -p '<prompt>'` | Wayland window menu; reads lines on stdin, prints the index or the line |
 | `OMNISHOT_PREFIX` | `screenshot` | prefix for the default filename |
 
@@ -47,7 +47,9 @@ For example, to use wmenu: `OMNISHOT_MENU=wmenu omnishot -w`.
 - Wayland `-w`: wlroots <= 0.20.2 pads some windows (e.g. Firefox) with black. On sway, omnishot
   crops this using the window size from Sway IPC (`$SWAYSOCK`); elsewhere the padding stays. Fixed in wlroots
   [3513da76](https://gitlab.freedesktop.org/wlroots/wlroots/-/commit/3513da76c42a65b5e1cc70a553461d07f67da119).
-- X11: the border's alpha is ignored without a compositor.
+- X11: without a compositing manager (picom, xcompmgr, ...) window alpha is ignored, so the border
+  is opaque and the shade over unselected areas is left out. The selection stays fully visible
+  either way.
 
 ## Build
 

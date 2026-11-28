@@ -1,9 +1,9 @@
 //! X11 backend: core GetImage on the root window, RandR for monitors,
-//! a pointer grab + XOR rubber band for interactive picking.
+//! a pointer grab + live outline for interactive picking.
 use crate::{Colors, Image, Mode, Result};
-use x11rb::connection::{Connection, RequestConnection as _};
+use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
-use x11rb::protocol::render::{self, ConnectionExt as _};
+use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::*;
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -26,20 +26,18 @@ pub fn capture(mode: Mode, colors: &Colors) -> Result<Image> {
     let rect = match mode {
         Mode::Desktop => full,
         Mode::Monitor | Mode::Selection => {
-            // Freeze the screen, select on the frozen copy, crop from it: the overlay never ends up in the shot.
             let monitors = match mode {
                 Mode::Monitor => Some(monitors(&conn, root)?),
                 _ => None,
             };
-            let frozen = grab_raw(&conn, root, full)?;
-            let r = select_area(&conn, screen, colors, &frozen, monitors.as_deref())?;
-            let r = clip(r, full).ok_or("selection is off-screen")?;
-            let stride = full.w as usize * 4;
-            let start = r.y as usize * stride + r.x as usize * 4;
-            return Ok(Image::from_bgrx(r.w as u32, r.h as u32, stride, &frozen[start..]));
+            select_area(&conn, screen_num, screen, colors, monitors.as_deref())?
         }
-        Mode::Window => pick_window(&conn, screen, colors)?,
+        Mode::Window => pick_window(&conn, screen_num, screen, colors)?,
     };
+    if !matches!(mode, Mode::Desktop) {
+        // The overlay is gone now; let a compositor repaint before reading the screen.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     grab(&conn, root, clip(rect, full).ok_or("selection is off-screen")?)
 }
 
@@ -72,20 +70,23 @@ fn window_rect(conn: &RustConnection, root: Window, w: Window) -> Result<Rect> {
     Ok(Rect { x: t.dst_x - b as i16, y: t.dst_y - b as i16, w: g.width + 2 * b, h: g.height + 2 * b })
 }
 
-/// Four thin override-redirect windows forming a rectangle outline. Real windows instead of
-/// drawing on the root, so the outline shows up under a compositor (picom) too.
+/// Four thin override-redirect windows forming a rectangle outline, and one window shading
+/// everything outside the selection. Real windows instead of drawing on the root, so both show up
+/// under a compositor (picom) too.
 struct Frame {
     sides: [Window; 4],
+    shade: Option<Window>,
+    full: Rect,
     shown: Option<Rect>,
+    shaded: bool,
 }
 
 const FRAME_PX: u16 = 3;
 
 impl Frame {
-    /// `rgb` is used as a TrueColor pixel value (the 24/32-bit root visual omnishot already requires).
-    /// shortcut: the border's alpha is ignored; plain windows can't be translucent without a compositor.
-    fn new(conn: &RustConnection, screen: &Screen, rgb: [u8; 4]) -> Result<Frame> {
-        let pixel = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+    fn new(conn: &RustConnection, screen_num: usize, screen: &Screen, full: Rect, colors: &Colors) -> Result<Frame> {
+        // TrueColor pixel values (the 24/32-bit root visual omnishot already requires).
+        let pixel = u32::from_be_bytes([0, colors.border[0], colors.border[1], colors.border[2]]);
         let aux = CreateWindowAux::new().background_pixel(pixel).override_redirect(1);
         let mut sides = [0; 4];
         for side in &mut sides {
@@ -95,7 +96,45 @@ impl Frame {
                 WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT, &aux,
             )?;
         }
-        Ok(Frame { sides, shown: None })
+        // shortcut: without a compositor the shade is dropped, since only it can blend the alpha
+        // and a frozen screen is not an option; upgrade: dither it through a shaped window.
+        let shade = if composited(conn, screen_num)? {
+            let [r, g, b, a] = colors.dim;
+            let win = conn.generate_id()?;
+            let shade_aux = CreateWindowAux::new().background_pixel(u32::from_be_bytes([0, r, g, b])).override_redirect(1);
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT, win, screen.root, full.x, full.y, full.w, full.h, 0,
+                WindowClass::INPUT_OUTPUT, x11rb::COPY_FROM_PARENT, &shade_aux,
+            )?;
+            // EWMH opacity: picom and friends multiply the window's alpha by it.
+            let opacity = conn.intern_atom(false, b"_NET_WM_WINDOW_OPACITY")?.reply()?.atom;
+            conn.change_property32(PropMode::REPLACE, win, opacity, AtomEnum::CARDINAL, &[a as u32 * 0x0101_0101])?;
+            Some(win)
+        } else {
+            None
+        };
+        Ok(Frame { sides, shade, full, shown: None, shaded: false })
+    }
+
+    /// Outline `r` and shade the rest of the screen, leaving the selection live. Maps both on first
+    /// use; the shade goes first, so the outline ends up above it.
+    fn select(&mut self, conn: &RustConnection, r: Rect) -> Result<()> {
+        if self.shown == Some(r) {
+            return Ok(());
+        }
+        if let Some(shade) = self.shade {
+            // The shade is a full-screen window; its shape is the screen minus the selection.
+            let bands: Vec<Rectangle> = subtract(self.full, r)
+                .iter()
+                .map(|b| Rectangle { x: b.x, y: b.y, width: b.w, height: b.h })
+                .collect();
+            conn.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::UNSORTED, shade, 0, 0, &bands)?;
+            if !self.shaded {
+                self.shaded = true;
+                conn.map_window(shade)?;
+            }
+        }
+        self.show(conn, r)
     }
 
     /// Outline drawn just inside `r`, so it stays visible for fullscreen windows and screen edges.
@@ -122,19 +161,33 @@ impl Frame {
                 conn.unmap_window(side)?;
             }
         }
+        if std::mem::take(&mut self.shaded) {
+            if let Some(shade) = self.shade {
+                conn.unmap_window(shade)?;
+            }
+        }
         Ok(())
     }
 
     fn is_part(&self, w: Window) -> bool {
-        self.sides.contains(&w)
+        self.sides.contains(&w) || self.shade == Some(w)
     }
 
     fn destroy(self, conn: &RustConnection) -> Result<()> {
         for side in self.sides {
             conn.destroy_window(side)?;
         }
+        if let Some(shade) = self.shade {
+            conn.destroy_window(shade)?;
+        }
         Ok(())
     }
+}
+
+/// A compositing manager (picom, xcompmgr, ...) owns `_NET_WM_CM_S<n>` while it runs.
+fn composited(conn: &RustConnection, screen_num: usize) -> Result<bool> {
+    let atom = conn.intern_atom(false, format!("_NET_WM_CM_S{screen_num}").as_bytes())?.reply()?.atom;
+    Ok(conn.get_selection_owner(atom)?.reply()?.owner != x11rb::NONE)
 }
 
 /// Top, bottom, left, right bars of thickness `t` inside `r`, as (x, y, w, h); never zero-sized.
@@ -199,59 +252,22 @@ impl Drop for Grab<'_> {
     }
 }
 
-/// Pick on a frozen, dimmed copy of the screen; the selection shows undimmed and outlined.
+/// Pick live on the screen: the outline follows the pointer, and the rest of the screen is shaded
+/// when a compositor is there to blend it.
 /// No `monitors`: drag an area; a plain click cancels.
 /// With `monitors`: the monitor under the pointer is lit; a click picks it.
-/// Esc or right click cancels. Pure core X + RENDER, no compositor needed.
-fn select_area(conn: &RustConnection, screen: &Screen, colors: &Colors, frozen: &[u8], monitors: Option<&[Rect]>) -> Result<Rect> {
+/// Esc or right click cancels. Pure core X + SHAPE, no compositor needed.
+fn select_area(conn: &RustConnection, screen_num: usize, screen: &Screen, colors: &Colors, monitors: Option<&[Rect]>) -> Result<Rect> {
     let root = screen.root;
-    let (w, h, depth) = (screen.width_in_pixels, screen.height_in_pixels, screen.root_depth);
-
-    // bright = the frozen screen; dim = bright darkened server-side with RENDER.
-    let gc = conn.generate_id()?;
-    conn.create_gc(gc, root, &CreateGCAux::new())?;
-    let bright = conn.generate_id()?;
-    conn.create_pixmap(depth, bright, root, w, h)?;
-    put_image(conn, bright, gc, w, h, depth, frozen)?;
-    let dim = conn.generate_id()?;
-    conn.create_pixmap(depth, dim, root, w, h)?;
-    conn.copy_area(bright, dim, gc, 0, 0, 0, 0, w, h)?;
-    conn.render_query_version(0, 11)?.reply()?;
-    let format = root_pict_format(conn, screen)?;
-    let pic = conn.generate_id()?;
-    conn.render_create_picture(pic, dim, format, &render::CreatePictureAux::new())?;
-    let shade = render_color(colors.dim);
-    conn.render_fill_rectangles(render::PictOp::OVER, pic, shade, &[Rectangle { x: 0, y: 0, width: w, height: h }])?;
-    conn.render_free_picture(pic)?;
-
-    // Fullscreen overlay whose background is the dimmed copy: the server repaints it by itself.
-    let overlay = conn.generate_id()?;
-    let aux = CreateWindowAux::new().background_pixmap(dim).override_redirect(1).event_mask(EventMask::EXPOSURE);
-    conn.create_window(depth, overlay, root, 0, 0, w, h, 0, WindowClass::INPUT_OUTPUT, screen.root_visual, &aux)?;
-    conn.map_window(overlay)?;
-    let mut frame = Frame::new(conn, screen, colors.border)?; // created after the overlay, so it stacks above it
+    let full = Rect { x: 0, y: 0, w: screen.width_in_pixels, h: screen.height_in_pixels };
+    let mut frame = Frame::new(conn, screen_num, screen, full, colors)?;
     let grab = Grab::new(conn, root)?;
 
-    let mut lit: Option<Rect> = None;
-    let light = |frame: &mut Frame, lit: &mut Option<Rect>, r: Rect| -> Result<()> {
-        if *lit == Some(r) {
-            return Ok(());
-        }
-        // Move the outline first: the strip it uncovers gets repainted dim by the server.
-        frame.show(conn, r)?;
-        // Light the new area, then re-dim only what left it: no full-screen repaint, no flicker.
-        conn.copy_area(bright, overlay, gc, r.x, r.y, r.x, r.y, r.w, r.h)?;
-        for old in lit.map(|old| subtract(old, r)).unwrap_or_default() {
-            conn.clear_area(false, overlay, old.x, old.y, old.w, old.h)?;
-        }
-        *lit = Some(r);
-        Ok(())
-    };
     let monitor_at = |x: i16, y: i16| monitors.and_then(|ms| ms.iter().copied().find(|m| contains(*m, x, y)));
     if monitors.is_some() {
         let p = conn.query_pointer(root)?.reply()?;
         if let Some(m) = monitor_at(p.root_x, p.root_y) {
-            light(&mut frame, &mut lit, m)?;
+            frame.select(conn, m)?;
         }
     }
 
@@ -264,19 +280,12 @@ fn select_area(conn: &RustConnection, screen: &Screen, colors: &Colors, frozen: 
             Event::KeyPress(e) => break Err(format!("cancelled (keycode {})", e.detail).into()),
             Event::MotionNotify(e) if monitors.is_some() => {
                 if let Some(m) = monitor_at(e.root_x, e.root_y) {
-                    light(&mut frame, &mut lit, m)?;
+                    frame.select(conn, m)?;
                 }
             }
             Event::MotionNotify(e) => {
                 let Some((x, y)) = start else { continue };
-                light(&mut frame, &mut lit, span(x, y, e.root_x, e.root_y))?;
-            }
-            // Anything the server repaints (dim background) inside the selection gets relit.
-            Event::Expose(e) => {
-                let exposed = Rect { x: e.x as i16, y: e.y as i16, w: e.width, h: e.height };
-                if let Some(r) = lit.and_then(|l| clip(exposed, l)) {
-                    conn.copy_area(bright, overlay, gc, r.x, r.y, r.x, r.y, r.w, r.h)?;
-                }
+                frame.select(conn, span(x, y, e.root_x, e.root_y))?;
             }
             Event::ButtonRelease(e) if e.detail == 1 => {
                 let Some((x, y)) = start else { continue };
@@ -291,48 +300,15 @@ fn select_area(conn: &RustConnection, screen: &Screen, colors: &Colors, frozen: 
     };
     drop(grab);
     frame.destroy(conn)?;
-    conn.destroy_window(overlay)?;
-    conn.free_pixmap(bright)?;
-    conn.free_pixmap(dim)?;
-    conn.free_gc(gc)?;
     conn.sync()?;
     result
 }
 
-/// Upload BGRX rows into `pixmap`, split to fit the server's maximum request size.
-fn put_image(conn: &RustConnection, pixmap: Pixmap, gc: Gcontext, w: u16, h: u16, depth: u8, data: &[u8]) -> Result<()> {
-    let stride = w as usize * 4;
-    let rows = ((conn.maximum_request_bytes() - 64) / stride).clamp(1, h as usize);
-    for y in (0..h as usize).step_by(rows) {
-        let n = rows.min(h as usize - y);
-        let chunk = &data[y * stride..(y + n) * stride];
-        conn.put_image(ImageFormat::Z_PIXMAP, pixmap, gc, w, n as u16, 0, y as i16, 0, depth, chunk)?;
-    }
-    Ok(())
-}
-
-/// RENDER colours are premultiplied 16-bit: OVER with this gives src*a + dst*(1-a).
-fn render_color([r, g, b, a]: [u8; 4]) -> render::Color {
-    let pre = |c: u8| (c as u32 * a as u32 * 0x101 / 0xff) as u16;
-    render::Color { red: pre(r), green: pre(g), blue: pre(b), alpha: a as u16 * 0x101 }
-}
-
-fn root_pict_format(conn: &RustConnection, screen: &Screen) -> Result<render::Pictformat> {
-    let formats = conn.render_query_pict_formats()?.reply()?;
-    formats
-        .screens
-        .iter()
-        .flat_map(|s| &s.depths)
-        .flat_map(|d| &d.visuals)
-        .find(|v| v.visual == screen.root_visual)
-        .map(|v| v.format)
-        .ok_or_else(|| "no RENDER format for the root visual".into())
-}
-
 /// The window under the pointer is outlined; a click captures it. Esc / right click cancels.
-fn pick_window(conn: &RustConnection, screen: &Screen, colors: &Colors) -> Result<Rect> {
+fn pick_window(conn: &RustConnection, screen_num: usize, screen: &Screen, colors: &Colors) -> Result<Rect> {
     let root = screen.root;
-    let mut frame = Frame::new(conn, screen, colors.border)?;
+    let full = Rect { x: 0, y: 0, w: screen.width_in_pixels, h: screen.height_in_pixels };
+    let mut frame = Frame::new(conn, screen_num, screen, full, colors)?;
     let grab = Grab::new(conn, root)?;
 
     let mut hover: Option<Rect> = None;
@@ -364,8 +340,6 @@ fn pick_window(conn: &RustConnection, screen: &Screen, colors: &Colors) -> Resul
     drop(grab);
     frame.destroy(conn)?;
     conn.sync()?;
-    // Let a compositor repaint before we read the screen, or the outline may be captured.
-    std::thread::sleep(std::time::Duration::from_millis(50));
     result
 }
 
@@ -437,14 +411,6 @@ mod tests {
         assert_eq!(got, [Rect { x: 6, y: 0, w: 4, h: 7 }, Rect { x: 0, y: 7, w: 10, h: 3 }]);
         assert_eq!(subtract(a, Rect { x: 20, y: 20, w: 5, h: 5 }), [a]);
         assert!(subtract(a, Rect { x: -1, y: -1, w: 20, h: 20 }).is_empty());
-    }
-
-    #[test]
-    fn render_color_is_premultiplied() {
-        let c = render_color([0xff, 0x80, 0, 0x80]);
-        assert_eq!((c.red, c.green, c.blue, c.alpha), (0x8080, 0x4080, 0, 0x8080));
-        let c = render_color([0, 0, 0, 0x80]); // the default: 50% black
-        assert_eq!((c.red, c.alpha), (0, 0x8080));
     }
 
     #[test]
